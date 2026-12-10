@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Time.Testing;
 using Nedis.Server.Modules.Identity.Infrastructure.Data;
 using Testcontainers.PostgreSql;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +17,9 @@ public sealed class IdentityApiFixture : IAsyncLifetime
     private WebApplication? _app;
     public HttpClient? _client;
     private bool _started = false;
+
+    public FakeTimeProvider Time { get; } = new(DateTimeOffset.UtcNow);
+
 
     public HttpClient Client => _client
         ?? throw new InvalidOperationException("The integration test fixture has not been initialized.");
@@ -39,6 +43,8 @@ public sealed class IdentityApiFixture : IAsyncLifetime
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer(); // подменяет транспорт на in-memory, конвейер настоящий
 
+        // The module uses TryAddSingleton(TimeProvider.System), so this wins.
+        builder.Services.AddSingleton<TimeProvider>(Time);
         builder.Services.AddIdentityModule(config, _postgres.GetConnectionString());
 
         _app = builder.Build();
@@ -47,14 +53,36 @@ public sealed class IdentityApiFixture : IAsyncLifetime
         await _app.StartAsync();
         _started = true;
 
-        // Tip: for this to work you should create a migration for your latest dbContext
-        using (var scope = _app.Services.CreateScope())
+        await using (var scope = _app.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
             await db.Database.MigrateAsync();
         }
 
         _client = _app.GetTestClient();
+    }
+
+    public async Task<SessionSnapshot[]> ReadSessionsAsync(Guid userId, CancellationToken ct = default)
+    {
+        if (_app is null)
+            throw new InvalidOperationException("The integration test fixture has not been initialized.");
+
+        await using var scope = _app.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
+
+        return await db.Sessions
+            .AsNoTracking()
+            .Where(s => s.UserId == userId)
+            .OrderBy(s => s.CreatedAt)
+            .Select(s => new SessionSnapshot(
+                s.Id,
+                s.UserId,
+                s.Generation,
+                s.CurrentHash,
+                s.PreviousHash,
+                s.ExpiresAt,
+                s.RevokedAt))
+            .ToArrayAsync(ct);
     }
 
     public async ValueTask DisposeAsync()
@@ -75,6 +103,15 @@ public sealed class IdentityApiFixture : IAsyncLifetime
         await _postgres.DisposeAsync();
     }
 }
+
+public sealed record SessionSnapshot(
+    Guid Id,
+    Guid UserId,
+    int Generation,
+    string CurrentHash,
+    string? PreviousHash,
+    DateTimeOffset ExpiresAt,
+    DateTimeOffset? RevokedAt);
 
 [CollectionDefinition(nameof(IdentityApiCollection))]
 public class IdentityApiCollection : ICollectionFixture<IdentityApiFixture>;
